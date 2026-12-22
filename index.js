@@ -7,19 +7,9 @@ const {
   Routes,
   MessageFlags,
 } = require("discord.js");
-const {
-  joinVoiceChannel,
-  getVoiceConnection,
-  VoiceConnectionStatus,
-  entersState,
-} = require("@discordjs/voice");
+const { joinVoiceChannel, getVoiceConnection } = require("@discordjs/voice");
 
 const OWNER_ID = (process.env.OWNER_ID || "1482844666952155147").trim();
-
-const desiredVoiceChannels = new Map(); // guildId -> channelId
-const reconnectTimers = new Map(); // guildId -> Timeout
-const reconnectAttempts = new Map(); // guildId -> number
-const reconnectingGuilds = new Set(); // guildId
 
 const client = new Client({
   intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates],
@@ -38,185 +28,23 @@ http
 const commands = [
   new SlashCommandBuilder()
     .setName("join")
-    .setDescription("Lock onto a voice channel and protect against move/disconnect")
+    .setDescription("Join a voice channel and stay AFK")
     .addStringOption((opt) =>
       opt
         .setName("channel_id")
-        .setDescription("Voice channel ID to lock onto")
+        .setDescription("Voice channel ID (optional)")
         .setRequired(false)
     ),
   new SlashCommandBuilder()
     .setName("leave")
-    .setDescription("Leave the current voice channel and disable lock"),
+    .setDescription("Leave the current voice channel"),
   new SlashCommandBuilder()
     .setName("status")
-    .setDescription("Show current voice connection status"),
+    .setDescription("Show current voice channel"),
 ].map((cmd) => cmd.toJSON());
 
 function isOwner(interaction) {
   return Boolean(OWNER_ID && interaction.user.id === OWNER_ID);
-}
-
-function clearReconnectTimer(guildId) {
-  const timer = reconnectTimers.get(guildId);
-  if (timer) {
-    clearTimeout(timer);
-    reconnectTimers.delete(guildId);
-  }
-}
-
-function isInTargetChannel(guild, channelId) {
-  const meChannelId = guild.members.me?.voice?.channelId;
-  const conn = getVoiceConnection(guild.id);
-  return (
-    meChannelId === channelId &&
-    conn &&
-    conn.joinConfig.channelId === channelId &&
-    [
-      VoiceConnectionStatus.Ready,
-      VoiceConnectionStatus.Connecting,
-      VoiceConnectionStatus.Signalling,
-    ].includes(conn.state.status)
-  );
-}
-
-function scheduleReconnect(guild, channelId, baseDelayMs = 4500) {
-  if (!channelId) return;
-
-  if (isInTargetChannel(guild, channelId)) {
-    clearReconnectTimer(guild.id);
-    reconnectingGuilds.delete(guild.id);
-    reconnectAttempts.delete(guild.id);
-    return;
-  }
-
-  if (reconnectTimers.has(guild.id)) return;
-
-  const attempts = reconnectAttempts.get(guild.id) || 0;
-  const delay = Math.min(baseDelayMs + attempts * 2000, 12000);
-
-  const timer = setTimeout(async () => {
-    reconnectTimers.delete(guild.id);
-    if (desiredVoiceChannels.get(guild.id) !== channelId) {
-      reconnectingGuilds.delete(guild.id);
-      return;
-    }
-
-    if (reconnectingGuilds.has(guild.id)) return;
-    reconnectingGuilds.add(guild.id);
-
-    try {
-      const channel = await guild.channels.fetch(channelId).catch(() => null);
-      if (!channel || !channel.isVoiceBased()) {
-        console.warn(`[voice] target channel unavailable: ${channelId}`);
-        return;
-      }
-
-      if (isInTargetChannel(guild, channelId)) {
-        reconnectAttempts.delete(guild.id);
-        return;
-      }
-
-      reconnectAttempts.set(guild.id, attempts + 1);
-      console.log(
-        `[voice] reconnecting to ${channel.id} (attempt ${attempts + 1})`
-      );
-      connectToChannel(channel, true);
-    } finally {
-      setTimeout(() => reconnectingGuilds.delete(guild.id), 2500);
-    }
-  }, delay);
-
-  reconnectTimers.set(guild.id, timer);
-}
-
-function attachAutoReconnect(connection, guild) {
-  let handlingDisconnect = false;
-
-  connection.on(VoiceConnectionStatus.Ready, () => {
-    handlingDisconnect = false;
-    setTimeout(() => {
-      const targetChannelId = desiredVoiceChannels.get(guild.id);
-      if (
-        targetChannelId &&
-        guild.members.me?.voice?.channelId === targetChannelId &&
-        connection.state.status === VoiceConnectionStatus.Ready
-      ) {
-        reconnectAttempts.delete(guild.id);
-      }
-    }, 4000);
-  });
-
-  connection.on(VoiceConnectionStatus.Disconnected, async () => {
-    if (handlingDisconnect) return;
-    handlingDisconnect = true;
-
-    const targetChannelId = desiredVoiceChannels.get(guild.id);
-    if (!targetChannelId) return;
-
-    try {
-      await Promise.race([
-        entersState(connection, VoiceConnectionStatus.Signalling, 4_000),
-        entersState(connection, VoiceConnectionStatus.Connecting, 4_000),
-      ]);
-      handlingDisconnect = false;
-    } catch {
-      try {
-        connection.destroy();
-      } catch {}
-      scheduleReconnect(guild, targetChannelId, 4500);
-    }
-  });
-
-  connection.on(VoiceConnectionStatus.Destroyed, () => {
-    const targetChannelId = desiredVoiceChannels.get(guild.id);
-    if (!targetChannelId) return;
-    if (guild.members.me?.voice?.channelId === targetChannelId) return;
-    scheduleReconnect(guild, targetChannelId, 5000);
-  });
-
-  connection.on("error", (err) => {
-    console.error(`[voice:${guild.id}]`, err.message || err);
-  });
-}
-
-function connectToChannel(voiceChannel, forceRecreate = false) {
-  const guild = voiceChannel.guild;
-  desiredVoiceChannels.set(guild.id, voiceChannel.id);
-
-  const existing = getVoiceConnection(guild.id);
-  const meChannelId = guild.members.me?.voice?.channelId;
-
-  if (existing) {
-    const sameChannel = existing.joinConfig.channelId === voiceChannel.id;
-    const activeState = [
-      VoiceConnectionStatus.Ready,
-      VoiceConnectionStatus.Connecting,
-      VoiceConnectionStatus.Signalling,
-    ].includes(existing.state.status);
-
-    if (!forceRecreate && sameChannel && activeState) {
-      return existing;
-    }
-    if (sameChannel && meChannelId === voiceChannel.id && activeState) {
-      return existing;
-    }
-
-    try {
-      existing.destroy();
-    } catch {}
-  }
-
-  const connection = joinVoiceChannel({
-    channelId: voiceChannel.id,
-    guildId: guild.id,
-    adapterCreator: guild.voiceAdapterCreator,
-    selfDeaf: true,
-    selfMute: false,
-  });
-
-  attachAutoReconnect(connection, guild);
-  return connection;
 }
 
 async function registerSlashCommands() {
@@ -239,35 +67,6 @@ client.once("clientReady", async () => {
   } catch (err) {
     console.error("[bot] failed to register slash commands:", err.message || err);
   }
-});
-
-client.on("voiceStateUpdate", (oldState, newState) => {
-  if (!client.user) return;
-  if (newState.id !== client.user.id) return;
-
-  const guild = newState.guild || oldState.guild;
-  if (!guild) return;
-
-  const lockedChannelId = desiredVoiceChannels.get(guild.id);
-  if (!lockedChannelId) return;
-
-  if (newState.channelId === lockedChannelId) {
-    clearReconnectTimer(guild.id);
-    return;
-  }
-
-  if (!newState.channelId) {
-    console.log(
-      `[voice] disconnected from ${lockedChannelId}, scheduling rejoin`
-    );
-    scheduleReconnect(guild, lockedChannelId, 4500);
-    return;
-  }
-
-  console.log(
-    `[voice] moved to ${newState.channelId}, returning to ${lockedChannelId}`
-  );
-  scheduleReconnect(guild, lockedChannelId, 4500);
 });
 
 client.on("interactionCreate", async (interaction) => {
@@ -325,13 +124,26 @@ client.on("interactionCreate", async (interaction) => {
     }
 
     try {
-      reconnectAttempts.delete(interaction.guild.id);
-      reconnectingGuilds.delete(interaction.guild.id);
-      clearReconnectTimer(interaction.guild.id);
-      connectToChannel(voiceChannel, true);
+      const existing = getVoiceConnection(interaction.guild.id);
+      if (existing) {
+        existing.destroy();
+      }
+
+      const connection = joinVoiceChannel({
+        channelId: voiceChannel.id,
+        guildId: interaction.guild.id,
+        adapterCreator: interaction.guild.voiceAdapterCreator,
+        selfDeaf: true,
+        selfMute: false,
+      });
+
+      connection.on("error", (err) => {
+        console.error(`[voice:${interaction.guild.id}]`, err.message || err);
+      });
+
       await interaction
         .editReply({
-          content: `🔒 Locked onto **${voiceChannel.name}** (\`${voiceChannel.id}\`) with move/disconnect protection.`,
+          content: `🎙️ Joined **${voiceChannel.name}** (\`${voiceChannel.id}\`).`,
         })
         .catch(console.error);
     } catch (err) {
@@ -344,11 +156,6 @@ client.on("interactionCreate", async (interaction) => {
   }
 
   if (interaction.commandName === "leave") {
-    desiredVoiceChannels.delete(interaction.guild.id);
-    reconnectAttempts.delete(interaction.guild.id);
-    reconnectingGuilds.delete(interaction.guild.id);
-    clearReconnectTimer(interaction.guild.id);
-
     const connection = getVoiceConnection(interaction.guild.id);
     if (connection) {
       connection.destroy();
@@ -358,28 +165,20 @@ client.on("interactionCreate", async (interaction) => {
     }
 
     await interaction
-      .editReply({ content: "👋 Left the voice channel and unlocked." })
+      .editReply({ content: "👋 Left the voice channel." })
       .catch(console.error);
     return;
   }
 
   if (interaction.commandName === "status") {
-    const lockedId = desiredVoiceChannels.get(interaction.guild.id);
     const connection = getVoiceConnection(interaction.guild.id);
     const currentId =
       interaction.guild.members.me?.voice?.channelId ||
       connection?.joinConfig?.channelId;
 
-    if (!currentId && !lockedId) {
-      await interaction
-        .editReply({ content: "🔇 Disconnected." })
-        .catch(console.error);
-      return;
-    }
-
     await interaction
       .editReply({
-        content: `🎙️ Current: ${currentId ? `<#${currentId}>` : "none"} | 🔒 Lock: ${lockedId ? `<#${lockedId}>` : "off"}.`,
+        content: currentId ? `🎙️ Connected to <#${currentId}>.` : "🔇 Disconnected.",
       })
       .catch(console.error);
   }
