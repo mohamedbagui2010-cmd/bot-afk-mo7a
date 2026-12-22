@@ -5,6 +5,7 @@ const {
   SlashCommandBuilder,
   REST,
   Routes,
+  MessageFlags,
 } = require("discord.js");
 const {
   joinVoiceChannel,
@@ -13,10 +14,7 @@ const {
   entersState,
 } = require("@discordjs/voice");
 
-const OWNER_ID = process.env.OWNER_ID || "1482844666952155147";
-const ENV_VOICE_CHANNEL_ID = (
-  process.env.VOICE_CHANNEL_ID || "1583907325612265542"
-).trim();
+const OWNER_ID = (process.env.OWNER_ID || "1482844666952155147").trim();
 
 const desiredVoiceChannels = new Map(); // guildId -> channelId
 const reconnectTimers = new Map(); // guildId -> Timeout
@@ -40,11 +38,11 @@ http
 const commands = [
   new SlashCommandBuilder()
     .setName("join")
-    .setDescription("Join your current voice channel and stay AFK")
+    .setDescription("Lock onto a voice channel and protect against move/disconnect")
     .addStringOption((opt) =>
       opt
         .setName("channel_id")
-        .setDescription("Optional voice channel ID to lock onto")
+        .setDescription("Voice channel ID to lock onto")
         .setRequired(false)
     ),
   new SlashCommandBuilder()
@@ -82,7 +80,7 @@ function isInTargetChannel(guild, channelId) {
   );
 }
 
-function scheduleReconnect(guild, channelId, baseDelayMs = 1500) {
+function scheduleReconnect(guild, channelId, baseDelayMs = 4500) {
   if (!channelId) return;
 
   if (isInTargetChannel(guild, channelId)) {
@@ -95,7 +93,7 @@ function scheduleReconnect(guild, channelId, baseDelayMs = 1500) {
   if (reconnectTimers.has(guild.id)) return;
 
   const attempts = reconnectAttempts.get(guild.id) || 0;
-  const delay = Math.min(baseDelayMs + attempts * 1500, 8000);
+  const delay = Math.min(baseDelayMs + attempts * 2000, 12000);
 
   const timer = setTimeout(async () => {
     reconnectTimers.delete(guild.id);
@@ -125,7 +123,7 @@ function scheduleReconnect(guild, channelId, baseDelayMs = 1500) {
       );
       connectToChannel(channel, true);
     } finally {
-      setTimeout(() => reconnectingGuilds.delete(guild.id), 1500);
+      setTimeout(() => reconnectingGuilds.delete(guild.id), 2500);
     }
   }, delay);
 
@@ -146,7 +144,7 @@ function attachAutoReconnect(connection, guild) {
       ) {
         reconnectAttempts.delete(guild.id);
       }
-    }, 3000);
+    }, 4000);
   });
 
   connection.on(VoiceConnectionStatus.Disconnected, async () => {
@@ -166,7 +164,7 @@ function attachAutoReconnect(connection, guild) {
       try {
         connection.destroy();
       } catch {}
-      scheduleReconnect(guild, targetChannelId, 1500);
+      scheduleReconnect(guild, targetChannelId, 4500);
     }
   });
 
@@ -174,7 +172,7 @@ function attachAutoReconnect(connection, guild) {
     const targetChannelId = desiredVoiceChannels.get(guild.id);
     if (!targetChannelId) return;
     if (guild.members.me?.voice?.channelId === targetChannelId) return;
-    scheduleReconnect(guild, targetChannelId, 1800);
+    scheduleReconnect(guild, targetChannelId, 5000);
   });
 
   connection.on("error", (err) => {
@@ -241,18 +239,6 @@ client.once("clientReady", async () => {
   } catch (err) {
     console.error("[bot] failed to register slash commands:", err.message || err);
   }
-
-  if (ENV_VOICE_CHANNEL_ID) {
-    const channel = await client.channels
-      .fetch(ENV_VOICE_CHANNEL_ID)
-      .catch(() => null);
-    if (channel && channel.isVoiceBased()) {
-      connectToChannel(channel, true);
-      console.log(`[voice] auto-joined ${channel.id}`);
-    } else {
-      console.warn(`[voice] channel not found: ${ENV_VOICE_CHANNEL_ID}`);
-    }
-  }
 });
 
 client.on("voiceStateUpdate", (oldState, newState) => {
@@ -274,14 +260,14 @@ client.on("voiceStateUpdate", (oldState, newState) => {
     console.log(
       `[voice] disconnected from ${lockedChannelId}, scheduling rejoin`
     );
-    scheduleReconnect(guild, lockedChannelId, 1500);
+    scheduleReconnect(guild, lockedChannelId, 4500);
     return;
   }
 
   console.log(
     `[voice] moved to ${newState.channelId}, returning to ${lockedChannelId}`
   );
-  scheduleReconnect(guild, lockedChannelId, 1500);
+  scheduleReconnect(guild, lockedChannelId, 4500);
 });
 
 client.on("interactionCreate", async (interaction) => {
@@ -289,17 +275,29 @@ client.on("interactionCreate", async (interaction) => {
 
   if (!isOwner(interaction)) {
     await interaction
-      .reply({ content: "🔒 You cannot use this bot.", ephemeral: true })
+      .reply({
+        content: "🔒 You cannot use this bot.",
+        flags: MessageFlags.Ephemeral,
+      })
       .catch(console.error);
     return;
   }
 
   if (!interaction.guild) {
     await interaction
-      .reply({ content: "Use this command inside a server.", ephemeral: true })
+      .reply({
+        content: "Use this command inside a server.",
+        flags: MessageFlags.Ephemeral,
+      })
       .catch(console.error);
     return;
   }
+
+  await interaction
+    .deferReply({
+      flags: interaction.commandName === "status" ? MessageFlags.Ephemeral : 0,
+    })
+    .catch(() => null);
 
   if (interaction.commandName === "join") {
     const providedId = interaction.options.getString("channel_id")?.trim();
@@ -319,9 +317,8 @@ client.on("interactionCreate", async (interaction) => {
 
     if (!voiceChannel) {
       await interaction
-        .reply({
+        .editReply({
           content: "🎧 Join a voice channel first or pass `channel_id`.",
-          ephemeral: true,
         })
         .catch(console.error);
       return;
@@ -329,17 +326,18 @@ client.on("interactionCreate", async (interaction) => {
 
     try {
       reconnectAttempts.delete(interaction.guild.id);
+      reconnectingGuilds.delete(interaction.guild.id);
       clearReconnectTimer(interaction.guild.id);
       connectToChannel(voiceChannel, true);
       await interaction
-        .reply({
-          content: `🔒 Locked onto **${voiceChannel.name}** (\`${voiceChannel.id}\`).`,
+        .editReply({
+          content: `🔒 Locked onto **${voiceChannel.name}** (\`${voiceChannel.id}\`) with move/disconnect protection.`,
         })
         .catch(console.error);
     } catch (err) {
       console.error("[join]", err.message || err);
       await interaction
-        .reply({ content: "⚠️ Failed to join voice channel.", ephemeral: true })
+        .editReply({ content: "⚠️ Failed to join voice channel." })
         .catch(console.error);
     }
     return;
@@ -360,7 +358,7 @@ client.on("interactionCreate", async (interaction) => {
     }
 
     await interaction
-      .reply({ content: "👋 Left the voice channel and unlocked." })
+      .editReply({ content: "👋 Left the voice channel and unlocked." })
       .catch(console.error);
     return;
   }
@@ -374,15 +372,14 @@ client.on("interactionCreate", async (interaction) => {
 
     if (!currentId && !lockedId) {
       await interaction
-        .reply({ content: "🔇 Disconnected.", ephemeral: true })
+        .editReply({ content: "🔇 Disconnected." })
         .catch(console.error);
       return;
     }
 
     await interaction
-      .reply({
+      .editReply({
         content: `🎙️ Current: ${currentId ? `<#${currentId}>` : "none"} | 🔒 Lock: ${lockedId ? `<#${lockedId}>` : "off"}.`,
-        ephemeral: true,
       })
       .catch(console.error);
   }
